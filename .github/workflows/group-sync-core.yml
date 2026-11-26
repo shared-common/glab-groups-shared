@@ -575,6 +575,9 @@ jobs:
           plan = json.loads(Path("plan.json").read_text(encoding="utf-8"))
           counts = plan.get("counts") or {}
           source_filter = plan.get("source_group_filter") or {}
+          missing_source_projects = [
+              item for item in (plan.get("missing_source_projects") or []) if isinstance(item, dict)
+          ]
           missing_source_groups = [
               item for item in (plan.get("missing_source_groups") or []) if isinstance(item, dict)
           ]
@@ -597,6 +600,7 @@ jobs:
           append_line(parts, f"- planned_source_groups: {source_filter.get('planned_source_groups', 0)}")
           append_line(parts, f"- target_project_namespaces: {source_filter.get('target_project_namespaces', plan.get('total_groups', 0))}")
           append_line(parts, f"- missing_source_groups: {source_filter.get('missing_source_groups', len(missing_source_groups))}")
+          append_line(parts, f"- missing_source_projects: {source_filter.get('missing_source_projects', len(missing_source_projects))}")
           append_line(parts, f"- excluded_source_groups: {source_filter.get('excluded_source_groups', len(excluded_source_groups))}")
           append_line(parts, f"- planned_targets: {plan.get('total_targets', 0)}")
           append_line(parts, f"- planned_actions: sync={counts.get('sync', 0)} skip={counts.get('skip', 0)} fail={counts.get('fail', 0)}")
@@ -608,6 +612,24 @@ jobs:
                   append_line(
                       parts,
                       f"- `{item.get('source_group_path', '<unknown>')}`: {item.get('planned_targets', 0)}",
+                  )
+
+          if missing_source_projects:
+              append_line(parts, "")
+              append_line(parts, "### Missing Source Projects")
+              for item in missing_source_projects[:50]:
+                  name = item.get("name") or "<unknown>"
+                  source_url = item.get("source_project_url") or "<unknown>"
+                  target_path = item.get("target_full_path") or "<unknown>"
+                  reason = item.get("reason") or "Source repository is unavailable"
+                  append_line(
+                      parts,
+                      f"- `{name}` from `{source_url}` skipped; target path `{target_path}` will not be mirrored this run. Reason: {reason}",
+                  )
+              if len(missing_source_projects) > 50:
+                  append_line(
+                      parts,
+                      f"- _... {len(missing_source_projects) - 50} additional entries omitted; see workflow artifacts for full JSON outputs._",
                   )
 
           with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as handle:
@@ -1024,6 +1046,9 @@ jobs:
 
           plan_counts = plan.get("counts") or {}
           source_filter = plan.get("source_group_filter") or {}
+          missing_source_projects = [
+              item for item in (plan.get("missing_source_projects") or []) if isinstance(item, dict)
+          ]
           missing_source_groups = [
               item for item in (plan.get("missing_source_groups") or []) if isinstance(item, dict)
           ]
@@ -1053,6 +1078,7 @@ jobs:
           append_line(parts, f"- planned_source_groups: {source_filter.get('planned_source_groups', 0)}")
           append_line(parts, f"- target_project_namespaces: {source_filter.get('target_project_namespaces', plan.get('total_groups', 0))}")
           append_line(parts, f"- missing_source_groups: {source_filter.get('missing_source_groups', len(missing_source_groups))}")
+          append_line(parts, f"- missing_source_projects: {source_filter.get('missing_source_projects', len(missing_source_projects))}")
           append_line(parts, f"- excluded_source_groups: {source_filter.get('excluded_source_groups', len(excluded_source_groups))}")
           append_line(parts, f"- planned_targets: {plan.get('total_targets', 0)}")
           append_line(parts, f"- planned_actions: sync={plan_counts.get('sync', 0)} skip={plan_counts.get('skip', 0)} fail={plan_counts.get('fail', 0)}")
@@ -1067,6 +1093,24 @@ jobs:
                   append_line(
                       parts,
                       f"- `{item.get('source_group_path', '<unknown>')}`: {item.get('planned_targets', 0)}",
+                  )
+
+          if missing_source_projects:
+              append_line(parts, "")
+              append_line(parts, "### Missing Source Projects")
+              for item in missing_source_projects[:MAX_MISSING_SOURCE_GROUPS]:
+                  name = item.get("name") or "<unknown>"
+                  source_url = item.get("source_project_url") or "<unknown>"
+                  target_path = item.get("target_full_path") or "<unknown>"
+                  reason = item.get("reason") or "Source repository is unavailable"
+                  append_line(
+                      parts,
+                      f"- `{name}` from `{source_url}` skipped; target path `{target_path}` will not be mirrored this run. Reason: {reason}",
+                  )
+              if len(missing_source_projects) > MAX_MISSING_SOURCE_GROUPS:
+                  append_line(
+                      parts,
+                      f"- _... {len(missing_source_projects) - MAX_MISSING_SOURCE_GROUPS} additional entries omitted; see workflow artifacts for full JSON outputs._",
                   )
 
           if missing_source_groups:

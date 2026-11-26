@@ -97,6 +97,8 @@ def main() -> int:
 
     analytics = {
         "generated_rows": len(rows),
+        "missing_source_groups": len(report.get("missing_source_groups") or []),
+        "missing_source_projects": len(report.get("missing_source_projects") or []),
         "report_counts": report.get("result_counts", {}),
         "status_breakdown": {},
         "parquet": {

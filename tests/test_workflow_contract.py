@@ -187,6 +187,12 @@ class SharedWorkflowContractTests(unittest.TestCase):
         self.assertNotIn("total_target_groups", text)
         self.assertNotIn("plan.md\n            report.json", text)
 
+    def test_missing_source_projects_are_reported_without_blocking_the_plan(self) -> None:
+        text = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("missing_source_projects", text)
+        self.assertIn("### Missing Source Projects", text)
+        self.assertIn("Source repository is unavailable; skipped for this run.", (REPO_ROOT / "lib" / "GlabGroups.pm").read_text(encoding="utf-8"))
+
     def test_markdown_files_are_not_uploaded_as_artifacts(self) -> None:
         text = WORKFLOW.read_text(encoding="utf-8")
         self.assertNotIn("plan.md", text.split("Upload plan artifact", 1)[1].split("Cleanup secrets", 1)[0])

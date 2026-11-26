@@ -115,6 +115,11 @@ such as `glab-forks/labwc`; the runtime creates or updates the target project
 as `<target_group_path>/<name>` without deriving target path segments from the
 source repository URL.
 
+If an explicit source repository is unavailable, discovery records the source
+and target paths, skips that entry for the current run, and continues with the
+remaining projects. A source that disappears after discovery is handled as the
+same per-repository skip during mirroring.
+
 Target project deletion stays outside this workflow. The shared runtime creates
 missing target projects, updates existing target project metadata, and skips
 archived sources.

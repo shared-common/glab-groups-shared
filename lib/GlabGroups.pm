@@ -506,6 +506,9 @@ sub _cmd_plan {
     if ( ref( $normalized->{missing_source_groups} ) eq "ARRAY" && @{ $normalized->{missing_source_groups} } ) {
         $plan->{missing_source_groups} = [ @{ $normalized->{missing_source_groups} } ];
     }
+    if ( ref( $normalized->{missing_source_projects} ) eq "ARRAY" && @{ $normalized->{missing_source_projects} } ) {
+        $plan->{missing_source_projects} = [ @{ $normalized->{missing_source_projects} } ];
+    }
     if ( ref( $normalized->{excluded_source_groups} ) eq "ARRAY" && @{ $normalized->{excluded_source_groups} } ) {
         $plan->{excluded_source_groups} = [ @{ $normalized->{excluded_source_groups} } ];
     }
@@ -513,6 +516,10 @@ sub _cmd_plan {
       || (
         ref( $plan->{missing_source_groups} ) eq "ARRAY"
         && @{ $plan->{missing_source_groups} }
+      )
+      || (
+        ref( $plan->{missing_source_projects} ) eq "ARRAY"
+        && @{ $plan->{missing_source_projects} }
       )
       || (
         ref( $plan->{excluded_source_groups} ) eq "ARRAY"
@@ -767,6 +774,7 @@ sub _cmd_mirror {
             else {
                 $result = eval { _mirror_entry( $target_client, $source_auth, $entry, $prepared ) };
                 if ($@) {
+                    my $error = _trim_error($@);
                     $result =
                         _gitlab_client_blocked_error($target_client)
                       ? _blocked_target_result(
@@ -774,12 +782,21 @@ sub _cmd_mirror {
                             _gitlab_client_blocked_error($target_client),
                             "mirror",
                         )
+                      : _is_missing_source_repository_error($error)
+                      ? {
+                            target_full_path => $entry->{target_full_path},
+                            planned_action => $entry->{action},
+                            status => "skipped",
+                            reason => "Source repository is unavailable; skipped for this run.",
+                            error => $error,
+                            failure_context => "source-fetch",
+                        }
                       : {
                             target_full_path => $entry->{target_full_path},
                             planned_action => $entry->{action},
                             status => "failed",
                             reason => "Repository failed after unrecoverable mirror error.",
-                            error => _trim_error($@),
+                            error => $error,
                         };
                 }
             }
@@ -866,6 +883,9 @@ sub _cmd_report {
         generated_at => _timestamp(),
         input_failures => \@input_failures,
         plan_counts => $plan->{counts},
+        missing_source_groups => $plan->{missing_source_groups} || [],
+        missing_source_projects => $plan->{missing_source_projects} || [],
+        excluded_source_groups => $plan->{excluded_source_groups} || [],
         plan_total_groups => $plan->{total_groups},
         plan_total_targets => $plan->{total_targets},
         result_counts => _aggregate_results( \@rows ),
@@ -907,6 +927,7 @@ sub _discover_inventory {
     my $source_auth = _load_source_auth();
     my @inventory;
     my @missing_source_groups;
+    my @missing_source_projects;
     my @excluded_source_groups;
     my $authoritative_projects = _config_authoritative_projects_by_target_full_path($config);
     my $has_authoritative_projects = scalar keys %{$authoritative_projects};
@@ -982,15 +1003,17 @@ sub _discover_inventory {
         elsif ( $unit->{type} eq "project" ) {
             my $project = $config->{projects}->[ $unit->{index} ];
             my $policy = _merge_policy( $config->{defaults}, {}, $project );
+            my $project_inventory = _discover_project_inventory(
+                $project,
+                $policy,
+                $source_auth,
+                {
+                    namespace => _matching_namespace_for_explicit_project( $config, $project ),
+                },
+                \@missing_source_projects,
+            );
             push @inventory, @{
-                _discover_project_inventory(
-                    $project,
-                    $policy,
-                    $source_auth,
-                    {
-                        namespace => _matching_namespace_for_explicit_project( $config, $project ),
-                    },
-                )
+                $project_inventory
             };
         }
         else {
@@ -1002,6 +1025,7 @@ sub _discover_inventory {
         discovered_at => _timestamp(),
         inventory => \@inventory,
         missing_source_groups => \@missing_source_groups,
+        missing_source_projects => \@missing_source_projects,
         excluded_source_groups => \@excluded_source_groups,
     };
 }
@@ -1089,6 +1113,7 @@ sub _merge_discover_payloads {
     ref($payloads) eq "ARRAY" or die "discover payloads must be a list\n";
     my @inventory;
     my @missing_source_groups;
+    my @missing_source_projects;
     my @excluded_source_groups;
     for my $payload ( @{$payloads} ) {
         ref($payload) eq "HASH" or die "discover payload must be an object\n";
@@ -1096,6 +1121,8 @@ sub _merge_discover_payloads {
           grep { ref($_) eq "HASH" } @{ $payload->{inventory} || [] };
         push @missing_source_groups,
           grep { ref($_) eq "HASH" } @{ $payload->{missing_source_groups} || [] };
+        push @missing_source_projects,
+          grep { ref($_) eq "HASH" } @{ $payload->{missing_source_projects} || [] };
         push @excluded_source_groups,
           grep { ref($_) eq "HASH" } @{ $payload->{excluded_source_groups} || [] };
     }
@@ -1103,6 +1130,7 @@ sub _merge_discover_payloads {
         discovered_at => _timestamp(),
         inventory => \@inventory,
         missing_source_groups => \@missing_source_groups,
+        missing_source_projects => \@missing_source_projects,
         excluded_source_groups => \@excluded_source_groups,
     };
 }
@@ -1301,7 +1329,7 @@ sub _discover_namespace_inventory {
 }
 
 sub _discover_project_inventory {
-    my ( $project, $policy, $source_auth, $opt ) = @_;
+    my ( $project, $policy, $source_auth, $opt, $missing_source_projects ) = @_;
     $opt ||= {};
     my $source = _parse_source_project_url( $project->{source_project_url}, $project->{name} );
     my $project_source_auth = {};
@@ -1316,7 +1344,24 @@ sub _discover_project_inventory {
         $source_auth_mode = "github_app";
     }
     my $chosen_clone_url = $source->{clone_url};
-    my $available = _discover_project_remote_refs( $source, $project_source_auth, $policy, \$chosen_clone_url );
+    my $available = eval {
+        _discover_project_remote_refs( $source, $project_source_auth, $policy, \$chosen_clone_url );
+    };
+    if ( !$available ) {
+        my $source_error = _trim_error($@);
+        if ( _is_missing_source_repository_error($source_error) ) {
+            my $safe_source_error = _redact_secret_material($source_error);
+            if ( ref($missing_source_projects) eq "ARRAY" ) {
+                push @{$missing_source_projects},
+                  _missing_source_project_notice_entry( $project, $source, $safe_source_error );
+            }
+            warn sprintf "source repository unavailable; skipping %s: %s\n",
+              ( $project->{source_project_url} || $project->{name} || "<unknown>" ),
+              $safe_source_error;
+            return [];
+        }
+        die $source_error . ( $source_error =~ /\n\z/ ? q{} : "\n" );
+    }
     my $has_refs =
          scalar( keys %{ $available->{branches} || {} } )
       || scalar( keys %{ $available->{tags} || {} } );
@@ -1391,6 +1436,19 @@ sub _normalize_inventory {
         discovered_at => $inventory->{discovered_at},
         inventory => \@normalized,
         missing_source_groups => \@missing_source_groups,
+        missing_source_projects => [
+            map {
+                {
+                    name => $_->{name},
+                    source_project_url => $_->{source_project_url},
+                    target_group_path => $_->{target_group_path},
+                    target_full_path => $_->{target_full_path},
+                    reason => $_->{reason},
+                    error => $_->{error},
+                }
+            }
+            grep { ref($_) eq "HASH" } @{ $inventory->{missing_source_projects} || [] }
+        ],
         excluded_source_groups => \@excluded_source_groups,
     };
 }
@@ -1664,6 +1722,7 @@ sub _source_group_filter_summary {
         missing_source_groups => scalar( grep { ref($_) eq "HASH" } @{ $inventory->{missing_source_groups} || [] } ),
         mode => $mode,
         planned_source_groups => scalar keys %planned_source_groups,
+        missing_source_projects => scalar( grep { ref($_) eq "HASH" } @{ $inventory->{missing_source_projects} || [] } ),
         target_project_namespaces => $target_namespace_count,
         top_source_groups_by_targets => [
             map {
@@ -1744,6 +1803,21 @@ sub _mirror_entry {
     };
     if ( !$available ) {
         my $source_error = _trim_error($@);
+        if ( _is_missing_source_repository_error($source_error) ) {
+            return {
+                target_full_path => $entry->{target_full_path},
+                (
+                    defined $requested_target_full_path
+                    ? ( requested_target_full_path => $requested_target_full_path )
+                    : ()
+                ),
+                planned_action => $entry->{action},
+                status => "skipped",
+                reason => "Source repository is unavailable; skipped for this run.",
+                error => $source_error,
+                failure_context => "source-ls-remote",
+            };
+        }
         if ( _git_output_reports_missing_source_credentials($source_error) ) {
             return {
                 target_full_path => $entry->{target_full_path},
@@ -2132,6 +2206,19 @@ sub _render_plan_summary {
         " batch_size=", ( $plan->{batch_size} || 0 ), "\n",
     );
     $text .= _render_top_source_groups_summary( $plan->{source_group_filter} );
+    my @missing_source_projects =
+      grep { ref($_) eq "HASH" } @{ $plan->{missing_source_projects} || [] };
+    if (@missing_source_projects) {
+        $text .= "\n### Missing Source Projects\n\n";
+        for my $item (@missing_source_projects) {
+            my $name = $item->{name} || "<unknown>";
+            my $source_url = $item->{source_project_url} || "<unknown>";
+            my $target_path = $item->{target_full_path}
+              || _join_path( $item->{target_group_path} || "<unknown>", $name );
+            my $reason = $item->{reason} || "Source repository is unavailable";
+            $text .= "- `$name` from `$source_url` skipped; target path `$target_path` will not be mirrored this run. Reason: $reason\n";
+        }
+    }
     my @missing_source_groups =
       grep { ref($_) eq "HASH" } @{ $plan->{missing_source_groups} || [] };
     if (@missing_source_groups) {
@@ -4031,6 +4118,15 @@ sub _ls_remote_reports_missing_repo {
     return 0;
 }
 
+sub _is_missing_source_repository_error {
+    my ($output) = @_;
+    return 0 unless defined $output && !ref($output) && length $output;
+    return 1 if _ls_remote_reports_missing_repo($output);
+    return 1 if $output =~ /git fetch failed .*?(?:repository .*?not found|does not appear to be a git repository|could not be found)/is;
+    return 1 if $output =~ /(?:remote|repository).{0,80}(?:not found|could not be found|does not exist)/is;
+    return 0;
+}
+
 sub _infer_default_branch_from_heads {
     my ($branches) = @_;
     return q{} unless $branches && ref($branches) eq "HASH";
@@ -4864,6 +4960,27 @@ sub _source_group_notice_entry {
         target_namespace_path => _join_path( $namespace->{target_namespace_path}, $source_group_path ),
     };
     $entry->{reason} = $reason if defined $reason && length $reason;
+    return $entry;
+}
+
+sub _missing_source_project_notice_entry {
+    my ( $project, $source, $error ) = @_;
+    my $name = $project->{name} || "<unknown>";
+    my $target_group_path = $project->{target_group_path};
+    my $entry = {
+        error => _trim_error($error),
+        name => $name,
+        reason => "Source repository is unavailable",
+        source_project_url => $project->{source_project_url},
+        target_group_path => $target_group_path,
+    };
+    if ( defined $target_group_path && length $target_group_path ) {
+        $entry->{target_full_path} = _join_path( $target_group_path, $name );
+    }
+    if ( ref($source) eq "HASH" ) {
+        $entry->{source_group_path} = $source->{group_path}
+          if defined $source->{group_path};
+    }
     return $entry;
 }
 
