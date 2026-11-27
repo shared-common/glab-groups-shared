@@ -10,9 +10,11 @@ use File::Path qw(make_path);
 use File::Spec;
 use File::Temp qw(tempdir tempfile);
 use Getopt::Long qw(GetOptionsFromArray);
+use Fcntl qw(F_GETFL F_SETFL O_NONBLOCK);
+use IO::Select ();
 use JSON::PP;
 use MIME::Base64 qw(decode_base64 encode_base64);
-use POSIX qw(strftime);
+use POSIX qw(_exit WNOHANG strftime);
 use Time::HiRes qw(sleep);
 use Time::Piece ();
 use URI::Escape qw(uri_escape_utf8);
@@ -41,11 +43,15 @@ my %DEFAULTS = (
     batch_size => 10,
     force_lfs => JSON::PP::false,
     git_timeout_seconds => 1800,
+    mirror_timeout_seconds => 900,
     max_blob_bytes => 100 * 1024 * 1024,
     max_parallel => 5,
     mirror_pristine_tar => JSON::PP::false,
     retry_attempts => 3,
     retry_backoff_seconds => 2,
+    source_check_timeout_seconds => 120,
+    source_retry_attempts => 2,
+    source_retry_backoff_seconds => 3,
     size_limit_bytes => 9 * 1024 * 1024 * 1024,
 );
 
@@ -61,9 +67,15 @@ my $GROUP_PROJECT_CREATION_LEVEL = "maintainer";
 my $GROUP_SHARED_RUNNERS_SETTING = "disabled_and_unoverridable";
 my $GROUP_SUBGROUP_CREATION_LEVEL = "maintainer";
 my $DISCOVERY_MAX_SHARDS = 250;
+my $MAX_PARALLEL = 10;
 my $GROUP_PATH_CONFLICT_RESOLUTION_ATTEMPTS = 4;
 my $GROUP_PATH_CONFLICT_RESOLUTION_BACKOFF_SECONDS = 1;
 my $TARGET_NAMESPACE_STATE_CACHE_MIN_TARGETS = 3;
+
+# A mirror entry can perform many independent Git and GitLab operations.  The
+# command timeout protects each subprocess, while this deadline protects the
+# complete entry from spending the rest of the workflow on one repository.
+our $ACTIVE_MIRROR_DEADLINE_EPOCH;
 
 sub run_cli {
     my (@argv) = @_;
@@ -772,7 +784,15 @@ sub _cmd_mirror {
                 );
             }
             else {
-                $result = eval { _mirror_entry( $target_client, $source_auth, $entry, $prepared ) };
+                my $mirror_timeout =
+                  ref( $entry->{policy} ) eq "HASH"
+                  ? ( $entry->{policy}->{mirror_timeout_seconds} || $DEFAULTS{mirror_timeout_seconds} )
+                  : $DEFAULTS{mirror_timeout_seconds};
+                local $ACTIVE_MIRROR_DEADLINE_EPOCH = time() + $mirror_timeout;
+                $result = eval {
+                    _assert_mirror_deadline();
+                    _mirror_entry( $target_client, $source_auth, $entry, $prepared );
+                };
                 if ($@) {
                     my $error = _trim_error($@);
                     $result =
@@ -790,6 +810,15 @@ sub _cmd_mirror {
                             reason => "Source repository check failed; skipped for this run.",
                             error => $error,
                             failure_context => "source-fetch",
+                        }
+                      : _is_timeout_error($error)
+                      ? {
+                            target_full_path => $entry->{target_full_path},
+                            planned_action => $entry->{action},
+                            status => "skipped",
+                            reason => "Repository exceeded its mirror time budget; skipped for this run.",
+                            error => $error,
+                            failure_context => "mirror-timeout",
                         }
                       : {
                             target_full_path => $entry->{target_full_path},
@@ -1777,6 +1806,7 @@ sub _source_group_filter_summary {
 
 sub _mirror_entry {
     my ( $target_client, $source_auth, $entry, $prepared_override ) = @_;
+    _assert_mirror_deadline();
     if ( $entry->{action} eq "skip" ) {
         return {
             target_full_path => $entry->{target_full_path},
@@ -1834,6 +1864,7 @@ sub _mirror_entry {
     my $entry_source_auth = _resolve_source_auth_for_entry( $source_auth, $entry );
     my $source_url = _maybe_auth_url( $entry->{source_http_url}, $entry_source_auth->{username}, $entry_source_auth->{token} );
     my $chosen_source_url = $source_url;
+    _assert_mirror_deadline();
     my $available = eval {
         _discover_remote_refs_from_urls(
             [ $source_url, _fallback_clone_url($source_url) ],
@@ -1895,6 +1926,7 @@ sub _mirror_entry {
             $entry->{target_full_path},
             $entry->{policy},
         );
+    _assert_mirror_deadline();
 
     if ( $source_empty_repo && $target_remote_refs ) {
         return {
@@ -2023,8 +2055,10 @@ sub _mirror_entry {
     $remote_result->{status} == 0 or die "git remote add target failed: $remote_result->{output}\n";
 
     _fetch_selected_refs( $repo_dir, $refs_to_sync, $entry->{policy} );
+    _assert_mirror_deadline();
     _checkout_selected_ref( $repo_dir, $refs_to_sync );
 
+    _assert_mirror_deadline();
     my $size_before = analyze_selected_refs( $repo_dir, $refs_to_sync, $entry->{policy}->{max_blob_bytes} );
     if ( $size_before->{total_bytes} > $entry->{policy}->{size_limit_bytes} ) {
         return {
@@ -2099,6 +2133,7 @@ sub _mirror_entry {
         return 1;
     };
     if ($needs_lfs) {
+        _assert_mirror_deadline();
         $sync_lfs_objects->();
     }
     if ( $default_branch && grep { $_ eq $default_branch } @{ $refs_to_sync->{branches} || [] } ) {
@@ -2114,6 +2149,7 @@ sub _mirror_entry {
     }
 
     my $push_ok = eval {
+        _assert_mirror_deadline();
         _push_selected_refs(
             $repo_dir,
             $refs_to_sync,
@@ -2151,6 +2187,7 @@ sub _mirror_entry {
         die $push_error =~ /\n\z/ ? $push_error : $push_error . "\n";
     }
     if ( _prepared_requires_finalize( $prepared, $entry ) ) {
+        _assert_mirror_deadline();
         if ( !$prepared->{project_id} ) {
             my $ensured = _ensure_target_project( $target_client, $entry );
             %{$prepared} = ( %{$prepared}, %{$ensured} );
@@ -2429,13 +2466,17 @@ sub _normalize_defaults_payload {
         batch_size => _defaulted_positive_int( $payload->{batch_size}, $DEFAULTS{batch_size}, "$label.defaults.batch_size" ),
         force_lfs => _bool_or_default( $payload->{force_lfs}, 0 ),
         git_timeout_seconds => _defaulted_positive_int( $payload->{git_timeout_seconds}, $DEFAULTS{git_timeout_seconds}, "$label.defaults.git_timeout_seconds" ),
+        mirror_timeout_seconds => _defaulted_positive_int( $payload->{mirror_timeout_seconds}, $DEFAULTS{mirror_timeout_seconds}, "$label.defaults.mirror_timeout_seconds" ),
         max_blob_bytes => _defaulted_bounded_positive_int( $payload->{max_blob_bytes}, $DEFAULTS{max_blob_bytes}, $DEFAULTS{max_blob_bytes}, "$label.defaults.max_blob_bytes" ),
-        max_parallel => _defaulted_bounded_positive_int( $payload->{max_parallel}, $DEFAULTS{max_parallel}, $DEFAULTS{max_parallel}, "$label.defaults.max_parallel" ),
+        max_parallel => _defaulted_bounded_positive_int( $payload->{max_parallel}, $DEFAULTS{max_parallel}, $MAX_PARALLEL, "$label.defaults.max_parallel" ),
         gitlab_source_include_subgroups => _bool_or_default( $payload->{gitlab_source_include_subgroups}, 0 ),
         read_retry_attempts => _defaulted_positive_int( $payload->{read_retry_attempts}, $GITLAB_READ_DEFAULTS{retry_attempts}, "$label.defaults.read_retry_attempts" ),
         read_retry_backoff_seconds => _defaulted_positive_int( $payload->{read_retry_backoff_seconds}, $GITLAB_READ_DEFAULTS{retry_backoff_seconds}, "$label.defaults.read_retry_backoff_seconds" ),
         retry_attempts => _defaulted_positive_int( $payload->{retry_attempts}, $DEFAULTS{retry_attempts}, "$label.defaults.retry_attempts" ),
         retry_backoff_seconds => _defaulted_positive_int( $payload->{retry_backoff_seconds}, $DEFAULTS{retry_backoff_seconds}, "$label.defaults.retry_backoff_seconds" ),
+        source_check_timeout_seconds => _defaulted_positive_int( $payload->{source_check_timeout_seconds}, $DEFAULTS{source_check_timeout_seconds}, "$label.defaults.source_check_timeout_seconds" ),
+        source_retry_attempts => _defaulted_positive_int( $payload->{source_retry_attempts}, $DEFAULTS{source_retry_attempts}, "$label.defaults.source_retry_attempts" ),
+        source_retry_backoff_seconds => _defaulted_positive_int( $payload->{source_retry_backoff_seconds}, $DEFAULTS{source_retry_backoff_seconds}, "$label.defaults.source_retry_backoff_seconds" ),
         size_limit_bytes => _defaulted_bounded_positive_int( $payload->{size_limit_bytes}, $DEFAULTS{size_limit_bytes}, $DEFAULTS{size_limit_bytes}, "$label.defaults.size_limit_bytes" ),
     };
 }
@@ -2451,6 +2492,7 @@ sub _normalize_namespace {
         allow_blob_rewrite => _optional_bool( $payload->{allow_blob_rewrite} ),
         force_lfs => _optional_bool( $payload->{force_lfs} ),
         git_timeout_seconds => $payload->{git_timeout_seconds},
+        mirror_timeout_seconds => _optional_positive_int( $payload->{mirror_timeout_seconds}, "$label.mirror_timeout_seconds" ),
         gitlab_source_include_subgroups => _optional_bool( $payload->{gitlab_source_include_subgroups} ),
         discovery_shards => _optional_bounded_positive_int( $payload->{discovery_shards}, $DISCOVERY_MAX_SHARDS, "$label.discovery_shards" ),
         name => _required_string( $payload->{name}, "$label.name" ),
@@ -2458,6 +2500,9 @@ sub _normalize_namespace {
         read_retry_backoff_seconds => _optional_positive_int( $payload->{read_retry_backoff_seconds}, "$label.read_retry_backoff_seconds" ),
         retry_attempts => _optional_positive_int( $payload->{retry_attempts}, "$label.retry_attempts" ),
         retry_backoff_seconds => _optional_positive_int( $payload->{retry_backoff_seconds}, "$label.retry_backoff_seconds" ),
+        source_check_timeout_seconds => _optional_positive_int( $payload->{source_check_timeout_seconds}, "$label.source_check_timeout_seconds" ),
+        source_retry_attempts => _optional_positive_int( $payload->{source_retry_attempts}, "$label.source_retry_attempts" ),
+        source_retry_backoff_seconds => _optional_positive_int( $payload->{source_retry_backoff_seconds}, "$label.source_retry_backoff_seconds" ),
         size_limit_bytes => _optional_bounded_positive_int( $payload->{size_limit_bytes}, $DEFAULTS{size_limit_bytes}, "$label.size_limit_bytes" ),
         max_blob_bytes => _optional_bounded_positive_int( $payload->{max_blob_bytes}, $DEFAULTS{max_blob_bytes}, "$label.max_blob_bytes" ),
         source_group_url => _required_https_url( $payload->{source_group_url}, "$label.source_group_url" ),
@@ -2476,6 +2521,7 @@ sub _normalize_project {
         allow_blob_rewrite => _optional_bool( $payload->{allow_blob_rewrite} ),
         force_lfs => _optional_bool( $payload->{force_lfs} ),
         git_timeout_seconds => $payload->{git_timeout_seconds},
+        mirror_timeout_seconds => _optional_positive_int( $payload->{mirror_timeout_seconds}, "$label.mirror_timeout_seconds" ),
         gitlab_source_include_subgroups => _optional_bool( $payload->{gitlab_source_include_subgroups} ),
         mirror_pristine_tar => _optional_bool( $payload->{mirror_pristine_tar} ),
         name => _required_path_segment( $payload->{name}, "$label.name" ),
@@ -2483,6 +2529,9 @@ sub _normalize_project {
         read_retry_backoff_seconds => _optional_positive_int( $payload->{read_retry_backoff_seconds}, "$label.read_retry_backoff_seconds" ),
         retry_attempts => _optional_positive_int( $payload->{retry_attempts}, "$label.retry_attempts" ),
         retry_backoff_seconds => _optional_positive_int( $payload->{retry_backoff_seconds}, "$label.retry_backoff_seconds" ),
+        source_check_timeout_seconds => _optional_positive_int( $payload->{source_check_timeout_seconds}, "$label.source_check_timeout_seconds" ),
+        source_retry_attempts => _optional_positive_int( $payload->{source_retry_attempts}, "$label.source_retry_attempts" ),
+        source_retry_backoff_seconds => _optional_positive_int( $payload->{source_retry_backoff_seconds}, "$label.source_retry_backoff_seconds" ),
         size_limit_bytes => _optional_bounded_positive_int( $payload->{size_limit_bytes}, $DEFAULTS{size_limit_bytes}, "$label.size_limit_bytes" ),
         max_blob_bytes => _optional_bounded_positive_int( $payload->{max_blob_bytes}, $DEFAULTS{max_blob_bytes}, "$label.max_blob_bytes" ),
         source_project_url => _required_https_url( $payload->{source_project_url}, "$label.source_project_url" ),
@@ -2512,12 +2561,16 @@ sub _merge_policy {
           allow_blob_rewrite
           force_lfs
           git_timeout_seconds
+          mirror_timeout_seconds
           gitlab_source_include_subgroups
           max_blob_bytes
           read_retry_attempts
           read_retry_backoff_seconds
           retry_attempts
           retry_backoff_seconds
+          source_check_timeout_seconds
+          source_retry_attempts
+          source_retry_backoff_seconds
           size_limit_bytes
         )) {
             next unless exists $overlay->{$key};
@@ -2557,10 +2610,14 @@ sub _merge_policy {
     }
     $policy->{target_branches_protect} = \@target_branches_to_protect;
     $policy->{git_timeout_seconds} ||= $DEFAULTS{git_timeout_seconds};
+    $policy->{mirror_timeout_seconds} ||= $DEFAULTS{mirror_timeout_seconds};
     $policy->{read_retry_attempts} ||= $GITLAB_READ_DEFAULTS{retry_attempts};
     $policy->{read_retry_backoff_seconds} ||= $GITLAB_READ_DEFAULTS{retry_backoff_seconds};
     $policy->{retry_attempts} ||= $DEFAULTS{retry_attempts};
     $policy->{retry_backoff_seconds} ||= $DEFAULTS{retry_backoff_seconds};
+    $policy->{source_check_timeout_seconds} ||= $DEFAULTS{source_check_timeout_seconds};
+    $policy->{source_retry_attempts} ||= $DEFAULTS{source_retry_attempts};
+    $policy->{source_retry_backoff_seconds} ||= $DEFAULTS{source_retry_backoff_seconds};
     $policy->{size_limit_bytes} ||= $DEFAULTS{size_limit_bytes};
     $policy->{max_blob_bytes} ||= $DEFAULTS{max_blob_bytes};
     return $policy;
@@ -4019,7 +4076,7 @@ sub _discover_remote_refs {
       if defined $source_url && !ref($source_url) && $source_url =~ /\Ahg::/;
     my $result = _run_command(
         [ "git", "ls-remote", "--heads", "--tags", "--symref", $source_url ],
-        _git_command_options( $policy, JSON::PP::true )
+        _source_git_command_options( $policy )
     );
     $result->{status} == 0 or die "git ls-remote failed: $result->{output}\n";
     return _parse_remote_refs_output( $result->{output} );
@@ -4043,7 +4100,7 @@ sub _discover_mercurial_remote_refs {
 
     $result = _run_command(
         [ "git", "-C", $repo_dir, "fetch", "--prune", "--tags", "source" ],
-        _git_command_options( $policy, JSON::PP::true )
+        _source_git_command_options( $policy )
     );
     $result->{status} == 0
       or die "git fetch failed during Mercurial source discovery: $result->{output}\n";
@@ -4138,7 +4195,7 @@ sub _discover_remote_refs_if_exists {
     my ( $source_url, $policy ) = @_;
     my $result = _run_command(
         [ "git", "ls-remote", "--heads", "--tags", "--symref", $source_url ],
-        _git_command_options( $policy, JSON::PP::true )
+        _source_git_command_options( $policy )
     );
     return _parse_remote_refs_output( $result->{output} ) if $result->{status} == 0;
     return undef if _ls_remote_reports_missing_repo( $result->{output} );
@@ -4176,6 +4233,23 @@ sub _is_source_repository_failure {
     return 1 if $output =~ /fatal:\s+unable to access\s+.*?(?:requested URL returned error|couldn't connect|timed out|connection|TLS|HTTP\s+5\d\d)/is;
     return 1 if $output =~ /(?:could not resolve host|failed to connect|couldn't connect|connection reset|connection refused|timed out|HTTP\s+5\d\d)/i;
     return 0;
+}
+
+sub _is_timeout_error {
+    my ($output) = @_;
+    return 0 unless defined $output && !ref($output) && length $output;
+    return 1 if $output =~ /command timed out/i;
+    return 1 if $output =~ /repository mirror deadline exceeded/i;
+    return 1 if $output =~ /workflow deadline exceeded/i;
+    return 1 if $output =~ /timed out after \d+/i;
+    return 0;
+}
+
+sub _assert_mirror_deadline {
+    my $remaining = _mirror_deadline_remaining();
+    return 1 unless defined $remaining;
+    return 1 if $remaining > 0;
+    die "repository mirror deadline exceeded\n";
 }
 
 sub _infer_default_branch_from_heads {
@@ -4575,7 +4649,7 @@ sub _github_request {
             && $attempt < $attempts
           )
         {
-            sleep( $backoff * $attempt );
+            _sleep_seconds( $backoff * $attempt );
             next;
         }
 
@@ -4634,7 +4708,7 @@ sub _http_text_request {
             && $attempt < $attempts
           )
         {
-            sleep( $backoff * $attempt );
+            _sleep_seconds( $backoff * $attempt );
             next;
         }
 
@@ -4686,10 +4760,30 @@ sub _current_epoch {
     return time();
 }
 
+sub _mirror_deadline_remaining {
+    return undef unless defined $ACTIVE_MIRROR_DEADLINE_EPOCH;
+    return $ACTIVE_MIRROR_DEADLINE_EPOCH - time();
+}
+
+sub _effective_command_timeout {
+    my ($requested_timeout) = @_;
+    my $timeout = $requested_timeout || 300;
+    my $remaining = _mirror_deadline_remaining();
+    return $timeout unless defined $remaining;
+    return 0 if $remaining <= 0;
+    return $timeout if $remaining >= $timeout;
+    return $remaining < 1 ? 0 : $remaining;
+}
+
 sub _sleep_seconds {
     my ($seconds) = @_;
     return 1 unless defined $seconds;
     return 1 if $seconds <= 0;
+    my $remaining = _mirror_deadline_remaining();
+    if ( defined $remaining ) {
+        return 1 if $remaining <= 0;
+        $seconds = $remaining if $seconds > $remaining;
+    }
     sleep($seconds);
     return 1;
 }
@@ -5814,20 +5908,150 @@ sub _run_command {
     my $attempts = $opt->{retryable} ? ( $opt->{retry_attempts} || $DEFAULTS{retry_attempts} ) : 1;
     my $backoff = $opt->{retry_backoff_seconds} || $DEFAULTS{retry_backoff_seconds};
 
-    my $command = join q{ }, map { _shell_quote($_) } @{$args};
-    my $wrapped = "timeout --signal=KILL ${timeout}s $command 2>&1";
-
     my $last_result;
     for my $attempt ( 1 .. $attempts ) {
-        my $output = qx{$wrapped};
-        my $status = $? >> 8;
-        my $result = { output => $output, status => $status };
+        my $result = _run_command_once( $args, $timeout );
         $last_result = $result;
-        return $result if $status == 0;
-        last unless _is_retryable_git_error($output) && $attempt < $attempts;
-        sleep( $backoff * $attempt );
+        return $result if $result->{status} == 0;
+        last unless _is_retryable_git_error( $result->{output} ) && $attempt < $attempts;
+        my $delay = $backoff * $attempt;
+        my $remaining = _mirror_deadline_remaining();
+        last if defined $remaining && $remaining <= $delay;
+        _sleep_seconds($delay);
     }
     return $last_result;
+}
+
+sub _run_command_once {
+    my ( $args, $requested_timeout ) = @_;
+    ref($args) eq "ARRAY" && @{$args}
+      or return { output => "command arguments are missing\n", status => 125 };
+
+    my $timeout = _effective_command_timeout($requested_timeout);
+    if ( $timeout <= 0 ) {
+        return {
+            output => sprintf( "command timed out before it started (limit %ss)\n", $requested_timeout || 300 ),
+            status => 124,
+            timed_out => JSON::PP::true,
+        };
+    }
+
+    pipe( my $stdout_read, my $stdout_write )
+      or return { output => "unable to create stdout pipe: $!\n", status => 125 };
+    pipe( my $stderr_read, my $stderr_write )
+      or return { output => "unable to create stderr pipe: $!\n", status => 125 };
+
+    my $pid = fork();
+    if ( !defined $pid ) {
+        close $stdout_read;
+        close $stdout_write;
+        close $stderr_read;
+        close $stderr_write;
+        return { output => "unable to fork command: $!\n", status => 125 };
+    }
+    if ( $pid == 0 ) {
+        close $stdout_read;
+        close $stderr_read;
+        setpgrp( 0, 0 );
+        open STDIN, "<", File::Spec->devnull()
+          or _exit(125);
+        open STDOUT, ">&", $stdout_write
+          or _exit(125);
+        open STDERR, ">&", $stderr_write
+          or _exit(125);
+        close $stdout_write;
+        close $stderr_write;
+        # CI must never wait for an interactive credential prompt.  Source
+        # and target credentials are supplied in the URL or request headers.
+        $ENV{GIT_TERMINAL_PROMPT} = "0";
+        $ENV{GCM_INTERACTIVE} = "Never";
+        $ENV{GIT_ASKPASS} = "/bin/false";
+        if ( !exec { $args->[0] } @{$args} ) {
+            print STDERR "unable to execute $args->[0]: $!\n";
+            _exit(127);
+        }
+    }
+
+    close $stdout_write;
+    close $stderr_write;
+    for my $handle ( $stdout_read, $stderr_read ) {
+        my $flags = fcntl( $handle, F_GETFL, 0 );
+        fcntl( $handle, F_SETFL, $flags | O_NONBLOCK ) if defined $flags;
+    }
+
+    my $selector = IO::Select->new( $stdout_read, $stderr_read );
+    my %stream_by_fd = (
+        fileno($stdout_read) => "stdout",
+        fileno($stderr_read) => "stderr",
+    );
+    my ( $stdout, $stderr ) = ( q{}, q{} );
+    my $start = time();
+    my $timed_out = 0;
+    my $wait_status;
+    my $append_output = sub {
+        my ( $which, $chunk ) = @_;
+        my $target = $which eq "stdout" ? \$stdout : \$stderr;
+        # Keep diagnostics bounded even when a broken remote emits a large
+        # response.  The tail is retained because Git errors are usually last.
+        my $max_bytes = 4 * 1024 * 1024;
+        $$target .= $chunk;
+        if ( length($$target) > $max_bytes ) {
+            $$target = "[command output truncated]\n" . substr( $$target, -$max_bytes );
+        }
+    };
+    my $read_ready = sub {
+        my (@handles) = @_;
+        for my $handle (@handles) {
+            my $bytes = sysread( $handle, my $chunk, 65536 );
+            if ( !defined $bytes || $bytes == 0 ) {
+                $selector->remove($handle);
+                close $handle;
+                next;
+            }
+            $append_output->( $stream_by_fd{ fileno($handle) } || "stderr", $chunk );
+        }
+    };
+
+    while (1) {
+        my $remaining = $timeout - ( time() - $start );
+        if ( $remaining <= 0 ) {
+            $timed_out = 1;
+            kill "TERM", -$pid;
+            my $grace_deadline = time() + 2;
+            while ( time() < $grace_deadline ) {
+                $read_ready->( $selector->can_read(0.1) );
+                last if waitpid( $pid, WNOHANG ) == $pid;
+            }
+            kill "KILL", -$pid if waitpid( $pid, WNOHANG ) == 0;
+            waitpid( $pid, 0 );
+            last;
+        }
+
+        $read_ready->( $selector->can_read( $remaining < 0.25 ? $remaining : 0.25 ) );
+        my $waited = waitpid( $pid, WNOHANG );
+        if ( $waited == $pid ) {
+            $wait_status = $?;
+            last;
+        }
+    }
+
+    # A short drain captures the final diagnostics without waiting forever for
+    # a grandchild that accidentally inherited one of the pipes.
+    my $drain_deadline = time() + 1;
+    while ( $selector->count && time() < $drain_deadline ) {
+        my @ready = $selector->can_read(0.1);
+        last unless @ready;
+        $read_ready->(@ready);
+    }
+    close $_ for $selector->handles;
+
+    my $output = $stdout . $stderr;
+    if ($timed_out) {
+        $output .= sprintf "command timed out after %ss\n", $requested_timeout || 300;
+        return { output => $output, status => 124, timed_out => JSON::PP::true };
+    }
+    my $status = defined $wait_status ? ( $wait_status >> 8 ) : 125;
+    return { output => $output, status => $status };
 }
 
 sub _git_command_options {
@@ -5844,14 +6068,22 @@ sub _git_command_options {
     return \%opt;
 }
 
+sub _source_git_command_options {
+    my ($policy) = @_;
+    $policy ||= {};
+    return {
+        retryable => JSON::PP::true,
+        retry_attempts => $policy->{source_retry_attempts} || $DEFAULTS{source_retry_attempts},
+        retry_backoff_seconds => $policy->{source_retry_backoff_seconds} || $DEFAULTS{source_retry_backoff_seconds},
+        timeout => $policy->{source_check_timeout_seconds} || $DEFAULTS{source_check_timeout_seconds},
+    };
+}
+
 sub _run_shell_command {
     my ( $command, $opt ) = @_;
     $opt ||= {};
     my $timeout = $opt->{timeout} || 300;
-    my $wrapped = "timeout --signal=KILL ${timeout}s sh -lc " . _shell_quote($command);
-    my $output = qx{$wrapped 2>&1};
-    my $status = $? >> 8;
-    return { output => $output, status => $status };
+    return _run_command( [ "sh", "-lc", $command ], { timeout => $timeout } );
 }
 
 sub _is_retryable_git_error {

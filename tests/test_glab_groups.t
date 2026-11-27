@@ -126,7 +126,7 @@ sub run_cmd {
             kind => "glab-groups/defaults",
             version => 1,
             defaults => {
-                max_parallel => 6,
+                max_parallel => 11,
             },
         }
     );
@@ -147,7 +147,7 @@ sub run_cmd {
     );
 
     my $error = eval { load_config_dir($dir); 1 } ? undef : $@;
-    like( $error, qr/defaults\.json\.defaults\.max_parallel must be less than or equal to 5/, "rejects max_parallel values above the workflow contract" );
+    like( $error, qr/defaults\.json\.defaults\.max_parallel must be less than or equal to 10/, "rejects max_parallel values above the workflow contract" );
 }
 
 {
@@ -5516,6 +5516,22 @@ ok(
     ),
     "git retry classification treats transient connect failures as retryable",
 );
+
+{
+    my $result = GlabGroups::_run_command(
+        [ "perl", "-e", "sleep 2" ],
+        { timeout => 1 },
+    );
+    is( $result->{status}, 124, "bounded command runner returns timeout status" );
+    ok( $result->{timed_out}, "bounded command runner marks timed-out subprocesses" );
+    like( $result->{output}, qr/command timed out after 1s/, "bounded command runner records timeout diagnostics" );
+}
+
+{
+    local $GlabGroups::ACTIVE_MIRROR_DEADLINE_EPOCH = time() - 1;
+    my $error = eval { GlabGroups::_assert_mirror_deadline(); 1 } ? undef : $@;
+    like( $error, qr/repository mirror deadline exceeded/, "expired repository budget is surfaced as a local timeout" );
+}
 
 {
     no warnings 'redefine';

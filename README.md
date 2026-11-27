@@ -23,14 +23,17 @@ The shared workflow uploads discovery, plan, result, report, CSV, JSON, and
 optional Parquet artifacts on every run. Source inventory is rebuilt live on
 each run through sharded discovery jobs; target GitLab group resolution stays
 path-based and in-memory for the lifetime of each mirror job. The shared
-workflow now also propagates a 5h50m run deadline and wraps the long-running
-discover/plan/mirror/report commands with `timeout` so runs stop before the
-hosted 6h ceiling.
+workflow now propagates a 5h50m run deadline, reserves separate discovery,
+planning, and mirror budgets, and wraps the long-running commands with
+`timeout` so discovery cannot consume the time reserved for mirroring before
+the hosted 6h ceiling.
 
 Discovery and mirror matrix jobs use `continue-on-error: true`. A failed shard
 therefore does not prevent planning or reporting from consuming artifacts from
-successful shards. A run only stops for a missing aggregate input, such as no
-successful discovery artifact or no successful mirror result.
+successful shards. Interrupted shards write empty discovery or per-batch skip
+artifacts, and reporting can synthesize a complete skip result when no mirror
+shard artifact is available. A run only stops for an invalid configuration or
+when discovery produces no usable targets and no recorded source skips.
 
 Config directories can use `.json`, `.jsonl`, `.yml`, or `.yaml` files.
 `projects.yml` is the authoritative explicit-project config for a wrapper. In
@@ -160,6 +163,12 @@ Each config directory exposes these defaults:
 - `additional_tags`: extra tag names to mirror on every run when present
 - `retry_attempts`: retry count for retryable git mirror operations
 - `retry_backoff_seconds`: backoff for retryable git mirror operations
+- `source_check_timeout_seconds`: maximum duration of one source repository
+  check before it is retried or skipped
+- `source_retry_attempts`: retry count for transient source check failures
+- `source_retry_backoff_seconds`: backoff between source check retries
+- `mirror_timeout_seconds`: complete per-repository mirror budget, including
+  target API, fetch, analysis, LFS, and push operations
 - `size_limit_bytes`: selected-ref packed storage budget, defaulting to 9 GiB
 - `max_blob_bytes`: blob limit, defaulting to 100 MiB
 
@@ -194,7 +203,11 @@ public namespaces when the target token has permission. When Git LFS reports
 remote locking support or missing local LFS objects, the runtime applies
 repo-local `locksverify` and `lfs.allowincompletepush` remediation and reruns
 `git lfs push --all` before retrying the Git push. When a source host refuses anonymous public Git
-reads, the runtime records a clear per-repository skip.
+reads, the runtime records a clear per-repository skip. Every subprocess runs
+in its own process group with a bounded output buffer and is terminated with
+its descendants when its command or repository budget expires. A timed-out
+repository is recorded as skipped and the next repository in the batch
+continues.
 
 Discovery matrix fan-out uses up to 250 jobs and runs at most 10 discovery jobs
 at the same time. Non-empty configs get at least 10 discovery matrix jobs, and

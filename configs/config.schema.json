@@ -184,6 +184,10 @@
           "type": "integer",
           "minimum": 1
         },
+        "mirror_timeout_seconds": {
+          "type": "integer",
+          "minimum": 1
+        },
         "gitlab_source_include_subgroups": {
           "type": "boolean",
           "default": false
@@ -211,6 +215,18 @@
           "minimum": 1
         },
         "retry_backoff_seconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "source_check_timeout_seconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "source_retry_attempts": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "source_retry_backoff_seconds": {
           "type": "integer",
           "minimum": 1
         },

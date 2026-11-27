@@ -58,6 +58,9 @@ jobs:
       discover-secret-list: ${{ steps.config_meta.outputs.discover-secret-list }}
       max-parallel: ${{ steps.config_meta.outputs.max-parallel }}
       mirror-secret-list: ${{ steps.config_meta.outputs.mirror-secret-list }}
+      discovery-deadline-epoch: ${{ steps.workflow_deadline.outputs.discovery-deadline-epoch }}
+      plan-deadline-epoch: ${{ steps.workflow_deadline.outputs.plan-deadline-epoch }}
+      mirror-deadline-epoch: ${{ steps.workflow_deadline.outputs.mirror-deadline-epoch }}
       workflow-deadline-epoch: ${{ steps.workflow_deadline.outputs.workflow-deadline-epoch }}
     steps:
       - name: Validate workflow inputs
@@ -180,7 +183,18 @@ jobs:
         run: |
           set -euo pipefail
           deadline_epoch="$(( $(date +%s) + 350 * 60 ))"
+          now_epoch="$(date +%s)"
+          discovery_deadline_epoch="$(( now_epoch + 180 * 60 ))"
+          plan_deadline_epoch="$(( now_epoch + 240 * 60 ))"
+          mirror_deadline_epoch="$(( deadline_epoch - 20 * 60 ))"
+          printf 'discovery-deadline-epoch=%s\n' "${discovery_deadline_epoch}" >> "${GITHUB_OUTPUT}"
+          printf 'plan-deadline-epoch=%s\n' "${plan_deadline_epoch}" >> "${GITHUB_OUTPUT}"
+          printf 'mirror-deadline-epoch=%s\n' "${mirror_deadline_epoch}" >> "${GITHUB_OUTPUT}"
           printf 'workflow-deadline-epoch=%s\n' "${deadline_epoch}" >> "${GITHUB_OUTPUT}"
+
+          # Discovery is intentionally capped at three hours and planning at
+          # four hours.  The remaining run budget is reserved for mirror
+          # shards and report generation.
 
       - name: Resolve config meta
         id: config_meta
@@ -359,7 +373,7 @@ jobs:
           secrets: ${{ needs.bootstrap.outputs.discover-secret-list }}
           output-dir: .secrets
 
-      - name: Fail when discovery BWS fetch exhausts retries
+      - name: Record discovery BWS fetch exhaustion
         if: >-
           ${{
             needs.bootstrap.outputs.discover-secret-list != ''
@@ -370,7 +384,6 @@ jobs:
         shell: bash
         run: |
           printf '%s\n' "BWS fetch failed after 3 attempts while loading discovery secrets" >&2
-          exit 1
 
       - name: Mask fetched discovery secrets
         if: >-
@@ -390,6 +403,7 @@ jobs:
           python3 shared/.github/scripts/mask_secret_files.py
 
       - name: Install Mercurial source bridge when needed for discovery
+        continue-on-error: true
         shell: bash
         run: |
           set -euo pipefail
@@ -404,7 +418,7 @@ jobs:
       - name: Discover source inventory shard
         shell: bash
         env:
-          WORKFLOW_DEADLINE_EPOCH: ${{ needs.bootstrap.outputs.workflow-deadline-epoch }}
+          WORKFLOW_DEADLINE_EPOCH: ${{ needs.bootstrap.outputs.discovery-deadline-epoch }}
         run: |
           set -euo pipefail
           discover_args=()
@@ -413,17 +427,27 @@ jobs:
           fi
           remaining_seconds="$(( WORKFLOW_DEADLINE_EPOCH - $(date +%s) ))"
           if [ "${remaining_seconds}" -le 0 ]; then
-            printf '%s\n' "workflow deadline exceeded before discovery started" >&2
-            exit 1
+            error_message="workflow deadline exceeded before discovery started"
+            printf '%s\n' "${error_message}" >&2
+            python3 shared/.github/scripts/write_empty_discovery.py \
+              --output "discover-${{ matrix.shard_index }}.json" \
+              --error "${error_message}"
+            exit 0
           fi
-          timeout --signal=TERM "${remaining_seconds}s" perl shared/.github/scripts/glab_groups.pl \
-            discover \
-            --config-dir "gh-actions-cfg/${{ inputs.config-path }}" \
-            --output "discover-${{ matrix.shard_index }}.json" \
-            --unit-start "${{ matrix.unit_start }}" \
-            --unit-stride "${{ matrix.unit_stride }}" \
-            --unit-limit "${{ matrix.unit_limit }}" \
-            "${discover_args[@]}"
+          if ! timeout --signal=TERM --kill-after=15s "${remaining_seconds}s" perl shared/.github/scripts/glab_groups.pl \
+              discover \
+              --config-dir "gh-actions-cfg/${{ inputs.config-path }}" \
+              --output "discover-${{ matrix.shard_index }}.json" \
+              --unit-start "${{ matrix.unit_start }}" \
+              --unit-stride "${{ matrix.unit_stride }}" \
+              --unit-limit "${{ matrix.unit_limit }}" \
+              "${discover_args[@]}"; then
+            error_message="discovery shard failed or timed out"
+            printf '%s\n' "${error_message}" >&2
+            python3 shared/.github/scripts/write_empty_discovery.py \
+              --output "discover-${{ matrix.shard_index }}.json" \
+              --error "${error_message}"
+          fi
 
       - name: Upload discovery artifact
         # actions/upload-artifact v7.0.1
@@ -451,6 +475,7 @@ jobs:
     outputs:
       batch-matrix: ${{ steps.batch_matrix.outputs.matrix }}
       batch-size: ${{ steps.plan_meta.outputs.batch-size }}
+      mirror-deadline-epoch: ${{ needs.bootstrap.outputs.mirror-deadline-epoch }}
       max-parallel: ${{ needs.bootstrap.outputs.max-parallel }}
       mirror-secret-list: ${{ needs.bootstrap.outputs.mirror-secret-list }}
       workflow-deadline-epoch: ${{ needs.bootstrap.outputs.workflow-deadline-epoch }}
@@ -475,6 +500,7 @@ jobs:
 
       - name: Download discovery artifacts
         # actions/download-artifact v8.0.1
+        continue-on-error: true
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
           pattern: glab-discover-*-${{ github.run_id }}
@@ -485,7 +511,7 @@ jobs:
         shell: bash
         env:
           BATCH_SIZE: ${{ needs.bootstrap.outputs.batch-size }}
-          WORKFLOW_DEADLINE_EPOCH: ${{ needs.bootstrap.outputs.workflow-deadline-epoch }}
+          WORKFLOW_DEADLINE_EPOCH: ${{ needs.bootstrap.outputs.plan-deadline-epoch }}
         run: |
           set -euo pipefail
           plan_args=()
@@ -498,8 +524,12 @@ jobs:
             discover_args+=(--discover-input "${file}")
           done
           if [ "${#discover_args[@]}" -eq 0 ]; then
-            printf '%s\n' "no discovery JSON files found" >&2
-            exit 1
+            printf '%s\n' "no discovery JSON files found; using an empty discovery payload" >&2
+            mkdir -p discover-artifacts
+            python3 shared/.github/scripts/write_empty_discovery.py \
+              --output discover-artifacts/discover-fallback.json \
+              --error "all discovery shards failed or produced no artifact"
+            discover_args+=(--discover-input discover-artifacts/discover-fallback.json)
           fi
           remaining_seconds="$(( WORKFLOW_DEADLINE_EPOCH - $(date +%s) ))"
           if [ "${remaining_seconds}" -le 0 ]; then
@@ -726,7 +756,7 @@ jobs:
           secrets: ${{ needs.plan.outputs.mirror-secret-list }}
           output-dir: .secrets
 
-      - name: Fail when target BWS fetch exhausts retries
+      - name: Record target BWS fetch exhaustion
         if: >-
           ${{
             steps.fetch_target_secrets_attempt_1.outcome != 'success'
@@ -736,7 +766,6 @@ jobs:
         shell: bash
         run: |
           printf '%s\n' "BWS fetch failed after 3 attempts while loading target secrets" >&2
-          exit 1
 
       - name: Mask fetched secrets
         if: >-
@@ -753,6 +782,7 @@ jobs:
           python3 shared/.github/scripts/mask_secret_files.py
 
       - name: Install Mercurial source bridge when needed for mirror
+        continue-on-error: true
         shell: bash
         run: |
           set -euo pipefail
@@ -764,26 +794,75 @@ jobs:
           printf '%s\n' "${HOME}/.local/bin" >> "${GITHUB_PATH}"
 
       - name: Mirror selected repositories for batch
+        if: >-
+          ${{
+            steps.fetch_target_secrets_attempt_1.outcome == 'success'
+            || steps.fetch_target_secrets_attempt_2.outcome == 'success'
+            || steps.fetch_target_secrets_attempt_3.outcome == 'success'
+          }}
         shell: bash
         env:
           GL_TARGET_TOKEN_SECRET_NAME: ${{ inputs.target-token-secret }}
-          WORKFLOW_DEADLINE_EPOCH: ${{ needs.plan.outputs.workflow-deadline-epoch }}
+          WORKFLOW_DEADLINE_EPOCH: ${{ needs.plan.outputs.mirror-deadline-epoch }}
         run: |
           set -euo pipefail
           remaining_seconds="$(( WORKFLOW_DEADLINE_EPOCH - $(date +%s) ))"
           if [ "${remaining_seconds}" -le 0 ]; then
-            printf '%s\n' "workflow deadline exceeded before mirror started" >&2
-            exit 1
+            error_message="workflow deadline exceeded before mirror started"
+            printf '%s\n' "${error_message}" >&2
+            python3 shared/.github/scripts/write_skipped_results.py \
+              --plan plan.json \
+              --batch-start "${{ matrix.batch_start }}" \
+              --batch-stride "${{ matrix.batch_stride }}" \
+              --batch-limit "${{ matrix.batch_limit }}" \
+              --output "results-${{ matrix.shard_index }}.json" \
+              --jsonl "results-${{ matrix.shard_index }}.jsonl" \
+              --reason "Repository skipped because the mirror phase deadline was reached." \
+              --error "${error_message}"
+            exit 0
           fi
-          timeout --signal=TERM "${remaining_seconds}s" perl shared/.github/scripts/glab_groups.pl \
-            mirror \
+          if ! timeout --signal=TERM --kill-after=15s "${remaining_seconds}s" perl shared/.github/scripts/glab_groups.pl \
+              mirror \
+              --plan plan.json \
+              --batch-size "${{ needs.plan.outputs.batch-size }}" \
+              --batch-start "${{ matrix.batch_start }}" \
+              --batch-stride "${{ matrix.batch_stride }}" \
+              --batch-limit "${{ matrix.batch_limit }}" \
+              --output "results-${{ matrix.shard_index }}.json" \
+              --jsonl "results-${{ matrix.shard_index }}.jsonl"; then
+            error_message="mirror shard failed or timed out"
+            printf '%s\n' "${error_message}" >&2
+            python3 shared/.github/scripts/write_skipped_results.py \
+              --plan plan.json \
+              --batch-start "${{ matrix.batch_start }}" \
+              --batch-stride "${{ matrix.batch_stride }}" \
+              --batch-limit "${{ matrix.batch_limit }}" \
+              --output "results-${{ matrix.shard_index }}.json" \
+              --jsonl "results-${{ matrix.shard_index }}.jsonl" \
+              --reason "Repository skipped because its mirror shard failed or timed out." \
+              --error "${error_message}"
+          fi
+
+      - name: Write skipped results when target secrets are unavailable
+        if: >-
+          ${{
+            always()
+            && steps.fetch_target_secrets_attempt_1.outcome != 'success'
+            && steps.fetch_target_secrets_attempt_2.outcome != 'success'
+            && steps.fetch_target_secrets_attempt_3.outcome != 'success'
+          }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 shared/.github/scripts/write_skipped_results.py \
             --plan plan.json \
-            --batch-size "${{ needs.plan.outputs.batch-size }}" \
             --batch-start "${{ matrix.batch_start }}" \
             --batch-stride "${{ matrix.batch_stride }}" \
             --batch-limit "${{ matrix.batch_limit }}" \
             --output "results-${{ matrix.shard_index }}.json" \
-            --jsonl "results-${{ matrix.shard_index }}.jsonl"
+            --jsonl "results-${{ matrix.shard_index }}.jsonl" \
+            --reason "Repository skipped because target credentials were unavailable." \
+            --error "BWS target secret fetch failed after three attempts"
 
       - name: Publish batch summary
         shell: bash
@@ -915,11 +994,33 @@ jobs:
 
       - name: Download batch result artifacts
         # actions/download-artifact v8.0.1
+        continue-on-error: true
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
           pattern: glab-results-*-${{ github.run_id }}
           path: results-artifacts
           merge-multiple: true
+
+      - name: Create fallback result artifact when mirror shards produced none
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          result_files=(results-artifacts/results-*.json)
+          if [ "${#result_files[@]}" -gt 0 ]; then
+            exit 0
+          fi
+          mkdir -p results-artifacts
+          python3 shared/.github/scripts/write_skipped_results.py \
+            --plan plan.json \
+            --batch-start 0 \
+            --batch-stride 1 \
+            --batch-limit 0 \
+            --output results-artifacts/results-fallback.json \
+            --jsonl results-artifacts/results-fallback.jsonl \
+            --reason "Repository skipped because no mirror shard completed." \
+            --error "No mirror result artifacts were produced"
 
       - name: Build report
         shell: bash
