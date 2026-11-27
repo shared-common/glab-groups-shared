@@ -782,12 +782,12 @@ sub _cmd_mirror {
                             _gitlab_client_blocked_error($target_client),
                             "mirror",
                         )
-                      : _is_missing_source_repository_error($error)
+                      : _is_source_repository_failure($error)
                       ? {
                             target_full_path => $entry->{target_full_path},
                             planned_action => $entry->{action},
                             status => "skipped",
-                            reason => "Source repository is unavailable; skipped for this run.",
+                            reason => "Source repository check failed; skipped for this run.",
                             error => $error,
                             failure_context => "source-fetch",
                         }
@@ -1003,17 +1003,35 @@ sub _discover_inventory {
         elsif ( $unit->{type} eq "project" ) {
             my $project = $config->{projects}->[ $unit->{index} ];
             my $policy = _merge_policy( $config->{defaults}, {}, $project );
-            my $project_inventory = _discover_project_inventory(
-                $project,
-                $policy,
-                $source_auth,
-                {
-                    namespace => _matching_namespace_for_explicit_project( $config, $project ),
-                },
-                \@missing_source_projects,
-            );
+            my $project_inventory;
+            my $project_ok = eval {
+                $project_inventory = _discover_project_inventory(
+                    $project,
+                    $policy,
+                    $source_auth,
+                    {
+                        namespace => _matching_namespace_for_explicit_project( $config, $project ),
+                    },
+                    \@missing_source_projects,
+                );
+                1;
+            };
+            if ( !$project_ok ) {
+                my $project_error = _redact_secret_material( _trim_error($@) );
+                push @missing_source_projects,
+                  _missing_source_project_notice_entry(
+                    $project,
+                    undef,
+                    $project_error,
+                    "Source project discovery failed",
+                  );
+                warn sprintf "source project discovery failed; skipping %s: %s\n",
+                  ( $project->{source_project_url} || $project->{name} || "<unknown>" ),
+                  $project_error;
+                $project_inventory = [];
+            }
             push @inventory, @{
-                $project_inventory
+                $project_inventory || []
             };
         }
         else {
@@ -1349,18 +1367,40 @@ sub _discover_project_inventory {
     };
     if ( !$available ) {
         my $source_error = _trim_error($@);
-        if ( _is_missing_source_repository_error($source_error) ) {
+        if ( _is_source_repository_failure($source_error) ) {
             my $safe_source_error = _redact_secret_material($source_error);
+            my $reason = _is_missing_source_repository_error($source_error)
+              ? "Source repository is unavailable"
+              : "Source project discovery failed";
             if ( ref($missing_source_projects) eq "ARRAY" ) {
                 push @{$missing_source_projects},
-                  _missing_source_project_notice_entry( $project, $source, $safe_source_error );
+                  _missing_source_project_notice_entry(
+                    $project,
+                    $source,
+                    $safe_source_error,
+                    $reason,
+                  );
             }
-            warn sprintf "source repository unavailable; skipping %s: %s\n",
+            warn sprintf "%s; skipping %s: %s\n",
+              lc($reason),
               ( $project->{source_project_url} || $project->{name} || "<unknown>" ),
               $safe_source_error;
             return [];
         }
-        die $source_error . ( $source_error =~ /\n\z/ ? q{} : "\n" );
+        my $safe_source_error = _redact_secret_material($source_error);
+        if ( ref($missing_source_projects) eq "ARRAY" ) {
+            push @{$missing_source_projects},
+              _missing_source_project_notice_entry(
+                $project,
+                $source,
+                $safe_source_error,
+                "Source project discovery failed",
+              );
+        }
+        warn sprintf "source project discovery failed; skipping %s: %s\n",
+          ( $project->{source_project_url} || $project->{name} || "<unknown>" ),
+          $safe_source_error;
+        return [];
     }
     my $has_refs =
          scalar( keys %{ $available->{branches} || {} } )
@@ -1803,7 +1843,7 @@ sub _mirror_entry {
     };
     if ( !$available ) {
         my $source_error = _trim_error($@);
-        if ( _is_missing_source_repository_error($source_error) ) {
+        if ( _is_source_repository_failure($source_error) ) {
             return {
                 target_full_path => $entry->{target_full_path},
                 (
@@ -1813,7 +1853,7 @@ sub _mirror_entry {
                 ),
                 planned_action => $entry->{action},
                 status => "skipped",
-                reason => "Source repository is unavailable; skipped for this run.",
+                reason => "Source repository check failed; skipped for this run.",
                 error => $source_error,
                 failure_context => "source-ls-remote",
             };
@@ -4127,6 +4167,17 @@ sub _is_missing_source_repository_error {
     return 0;
 }
 
+sub _is_source_repository_failure {
+    my ($output) = @_;
+    return 0 unless defined $output && !ref($output) && length $output;
+    return 1 if _is_missing_source_repository_error($output);
+    return 1 if $output =~ /git ls-remote failed:/i;
+    return 1 if $output =~ /git fetch failed(?: during Mercurial source discovery| for branch| for tag)?\s*:/i;
+    return 1 if $output =~ /fatal:\s+unable to access\s+.*?(?:requested URL returned error|couldn't connect|timed out|connection|TLS|HTTP\s+5\d\d)/is;
+    return 1 if $output =~ /(?:could not resolve host|failed to connect|couldn't connect|connection reset|connection refused|timed out|HTTP\s+5\d\d)/i;
+    return 0;
+}
+
 sub _infer_default_branch_from_heads {
     my ($branches) = @_;
     return q{} unless $branches && ref($branches) eq "HASH";
@@ -4964,13 +5015,13 @@ sub _source_group_notice_entry {
 }
 
 sub _missing_source_project_notice_entry {
-    my ( $project, $source, $error ) = @_;
+    my ( $project, $source, $error, $reason ) = @_;
     my $name = $project->{name} || "<unknown>";
     my $target_group_path = $project->{target_group_path};
     my $entry = {
         error => _trim_error($error),
         name => $name,
-        reason => "Source repository is unavailable",
+        reason => $reason || "Source repository is unavailable",
         source_project_url => $project->{source_project_url},
         target_group_path => $target_group_path,
     };

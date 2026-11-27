@@ -889,6 +889,35 @@ JSONL
 {
     no warnings 'redefine';
 
+    local *GlabGroups::_load_source_auth = sub {
+        return { github_app => undef, github_installation_tokens => {} };
+    };
+    local *GlabGroups::_discover_remote_refs = sub {
+        die "git ls-remote failed: fatal: unable to access 'https://codeberg.org/example/repo/': The requested URL returned error: 503\n";
+    };
+
+    my $inventory = GlabGroups::_discover_inventory(
+        {
+            defaults => { additional_branches => [], additional_tags => [] },
+            namespaces => [],
+            projects => [
+                {
+                    name => "repo",
+                    source_project_url => "https://codeberg.org/example/repo",
+                    target_group_path => "glab-forks/example",
+                },
+            ],
+        }
+    );
+
+    is( scalar @{ $inventory->{inventory} }, 0, "transient source failures do not create inventory targets" );
+    is( $inventory->{missing_source_projects}->[0]->{reason}, "Source project discovery failed", "transient source failures are recorded as skipped project failures" );
+    like( $inventory->{missing_source_projects}->[0]->{error}, qr/503/, "transient source failure details are retained" );
+}
+
+{
+    no warnings 'redefine';
+
     local *GlabGroups::_resolve_source_auth_for_entry = sub {
         return { token => undef, username => undef };
     };
@@ -914,6 +943,36 @@ JSONL
 
     is( $result->{status}, "skipped", "a source deleted after discovery is skipped during mirroring" );
     is( $result->{failure_context}, "source-ls-remote", "late missing-source skips identify the source check" );
+}
+
+{
+    no warnings 'redefine';
+
+    local *GlabGroups::_resolve_source_auth_for_entry = sub {
+        return { token => undef, username => undef };
+    };
+    local *GlabGroups::_discover_remote_refs_from_urls = sub {
+        die "git ls-remote failed: fatal: unable to access 'https://codeberg.org/example/repo/': The requested URL returned error: 503\n";
+    };
+
+    my $result = GlabGroups::_mirror_entry(
+        {
+            base_url => "https://gitlab.example.invalid",
+            sync_branch => "managed/sync",
+        },
+        {},
+        {
+            action => "sync",
+            policy => {},
+            source_empty_repo => JSON::PP::false,
+            source_full_path => "example/repo",
+            source_http_url => "https://codeberg.org/example/repo",
+            target_full_path => "glab-forks/example/repo",
+        },
+    );
+
+    is( $result->{status}, "skipped", "transient source failures are skipped during mirroring" );
+    is( $result->{reason}, "Source repository check failed; skipped for this run.", "transient mirror failures use the source skip reason" );
 }
 
 {

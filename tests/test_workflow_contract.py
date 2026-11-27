@@ -48,6 +48,10 @@ class SharedWorkflowContractTests(unittest.TestCase):
         self.assertIn("--batch-stride \"${{ matrix.batch_stride }}\"", text)
         self.assertIn("--batch-limit \"${{ matrix.batch_limit }}\"", text)
         self.assertIn("needs: [plan, mirror]", text)
+        self.assertIn("discover:\n    needs: bootstrap\n    runs-on: ubuntu-24.04\n    timeout-minutes: 180\n    continue-on-error: true", text)
+        self.assertIn("mirror:\n    needs: plan\n    runs-on: ubuntu-24.04\n    timeout-minutes: 350\n    continue-on-error: true", text)
+        self.assertIn("plan:\n    needs: [bootstrap, discover]\n    if: ${{ always() && needs.bootstrap.result == 'success' }}", text)
+        self.assertIn("report:\n    needs: [plan, mirror]\n    if: ${{ always() && needs.plan.result == 'success' }}", text)
 
     def test_uses_config_specific_target_pat_secret(self) -> None:
         text = WORKFLOW.read_text(encoding="utf-8")
@@ -200,7 +204,9 @@ class SharedWorkflowContractTests(unittest.TestCase):
         text = WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("missing_source_projects", text)
         self.assertIn("### Missing Source Projects", text)
-        self.assertIn("Source repository is unavailable; skipped for this run.", (REPO_ROOT / "lib" / "GlabGroups.pm").read_text(encoding="utf-8"))
+        runtime = (REPO_ROOT / "lib" / "GlabGroups.pm").read_text(encoding="utf-8")
+        self.assertIn("Source repository check failed; skipped for this run.", runtime)
+        self.assertIn("_is_source_repository_failure", runtime)
 
     def test_markdown_files_are_not_uploaded_as_artifacts(self) -> None:
         text = WORKFLOW.read_text(encoding="utf-8")

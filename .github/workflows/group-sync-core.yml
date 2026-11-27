@@ -281,6 +281,7 @@ jobs:
     needs: bootstrap
     runs-on: ubuntu-24.04
     timeout-minutes: 180
+    continue-on-error: true
     permissions:
       contents: read
     strategy:
@@ -442,6 +443,7 @@ jobs:
 
   plan:
     needs: [bootstrap, discover]
+    if: ${{ always() && needs.bootstrap.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
@@ -649,6 +651,7 @@ jobs:
     needs: plan
     runs-on: ubuntu-24.04
     timeout-minutes: 350
+    continue-on-error: true
     permissions:
       contents: read
     strategy:
@@ -888,6 +891,7 @@ jobs:
 
   report:
     needs: [plan, mirror]
+    if: ${{ always() && needs.plan.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
