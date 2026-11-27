@@ -196,6 +196,11 @@ GitLab instance-root configs with `groups.jsonl` split each configured source
 group path into its own discovery unit so large wrappers such as Debian do not
 serialize all discovery through a single job.
 
+When a Mercurial source is present, the workflow installs the bridge through
+`.github/scripts/apt_install_filtered.sh`. The helper performs an isolated APT
+transaction that excludes only `packages.microsoft.com`, preventing a broken
+runner-side Microsoft source from blocking the required Ubuntu package update.
+
 Plan and workflow summaries distinguish `configured_source_groups` from
 `target_project_namespaces`. The first is the checked-in `groups.jsonl`
 top-level allowlist size; the second is the number of target namespaces that

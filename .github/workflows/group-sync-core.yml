@@ -396,8 +396,7 @@ jobs:
           if [ ! -f "${projects_file}" ] || ! grep -Eq "source_project_url:[[:space:]]*['\"]?https://hg\\.sr\\.ht/" "${projects_file}"; then
             exit 0
           fi
-          sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y mercurial python3-pip
+          bash shared/.github/scripts/apt_install_filtered.sh mercurial python3-pip
           python3 -m pip install --user --disable-pip-version-check git-remote-hg==1.0.5
           printf '%s\n' "${HOME}/.local/bin" >> "${GITHUB_PATH}"
 
@@ -757,8 +756,7 @@ jobs:
           if ! grep -Eq '"source_http_url"[[:space:]]*:[[:space:]]*"hg::https://hg\.sr\.ht/' plan.json; then
             exit 0
           fi
-          sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y mercurial python3-pip
+          bash shared/.github/scripts/apt_install_filtered.sh mercurial python3-pip
           python3 -m pip install --user --disable-pip-version-check git-remote-hg==1.0.5
           printf '%s\n' "${HOME}/.local/bin" >> "${GITHUB_PATH}"
 

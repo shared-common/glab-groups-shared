@@ -131,10 +131,19 @@ class SharedWorkflowContractTests(unittest.TestCase):
         self.assertIn("Install Mercurial source bridge when needed for discovery", text)
         self.assertIn("Install Mercurial source bridge when needed for mirror", text)
         self.assertIn("python3 -m pip install --user --disable-pip-version-check git-remote-hg==1.0.5", text)
-        self.assertIn("sudo DEBIAN_FRONTEND=noninteractive apt-get install -y mercurial python3-pip", text)
+        self.assertIn("bash shared/.github/scripts/apt_install_filtered.sh mercurial python3-pip", text)
+        self.assertNotIn("sudo apt-get update", text)
+        self.assertNotIn("sudo DEBIAN_FRONTEND=noninteractive apt-get install -y mercurial python3-pip", text)
         self.assertIn('printf \'%s\\n\' "${HOME}/.local/bin" >> "${GITHUB_PATH}"', text)
         self.assertIn('grep -Eq "source_project_url:[[:space:]]*[\'\\"]?https://hg\\\\.sr\\\\.ht/"', text)
         self.assertIn('grep -Eq \'"source_http_url"[[:space:]]*:[[:space:]]*"hg::https://hg\\.sr\\.ht/\' plan.json', text)
+
+    def test_filtered_apt_helper_excludes_only_the_broken_microsoft_source(self) -> None:
+        helper = (REPO_ROOT / ".github" / "scripts" / "apt_install_filtered.sh").read_text(encoding="utf-8")
+        self.assertIn("packages[.]microsoft[.]com", helper)
+        self.assertIn("Dir::Etc::sourceparts", helper)
+        self.assertIn("Acquire::Retries=3", helper)
+        self.assertIn("--no-install-recommends", helper)
 
     def test_workflow_runtime_is_capped_below_six_hours(self) -> None:
         text = WORKFLOW.read_text(encoding="utf-8")
